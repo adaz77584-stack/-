@@ -1,0 +1,26 @@
+PORT=3000
+DB_FILE=./data.db
+# عدد نسخ التطبيق (افتراضي = عدد أنوية الجهاز) — للتشغيل المتعدد: node ops/cluster.js
+WORKERS=4
+# لو خلف Cloudflare: cf-connecting-ip  (لا تضبطها لو مش خلفه، وإلا ممكن حد يزوّر الـIP)
+REAL_IP_HEADER=
+LB_RATE=600
+RATE_LIMIT=300
+# FULL = أأمن للإجابات والفلوس (افتراضي). NORMAL أسرع شوية لكن ممكن تضيع آخر معاملة لو الجهاز فصل كهربا
+SQLITE_SYNC=FULL
+ADMIN_USER=admin
+ADMIN_PASS=
+FAWRY_MERCHANT_CODE=
+FAWRY_SECURE_KEY=
+FAWRY_BASE=https://atfawry.fawrystaging.com
+FAWRY_CUSTOMER_EMAIL=noreply@yourdomain.com
+DEMO_FAWRY=0
+TRUST_PROXY=0
+
+# مفتاح تشفير أسرار الربط (مفاتيح Stripe/Fawry/Twilio…). لو فاضي بيتولّد ملف data.db.key — خد منه نسخة وماتفقدوش
+MASTER_KEY=
+# للتجربة المحلية فقط (بيسمح بعناوين محلية في الربط). ممنوع في الإنتاج
+ALLOW_PRIVATE_URLS=0
+
+# توكن سري عشوائي (32+ حرف): بيحمي مسار /_caddy/ask اللي Caddy بيسأله قبل إصدار شهادة HTTPS لدومين مدرس. نفس القيمة للتطبيق وCaddy
+CADDY_ASK_TOKEN=

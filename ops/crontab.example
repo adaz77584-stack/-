@@ -1,0 +1,1 @@
+0 3 * * * cd /opt/edu && node ops/backup.js /opt/edu/backups  # نسخة يومية 3 الفجر + اختبار استعادة

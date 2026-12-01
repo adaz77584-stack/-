@@ -1,0 +1,10 @@
+.env
+data.db
+data.db-shm
+data.db-wal
+*.db
+*.db-shm
+*.db-wal
+*.db.key
+backups/
+node_modules/

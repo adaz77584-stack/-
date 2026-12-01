@@ -1,0 +1,26 @@
+{
+ "name": "edu-platform",
+ "version": "1.0.0",
+ "private": true,
+ "main": "server.js",
+ "scripts": {
+  "start": "node server.js",
+  "cluster": "node ops/cluster.js",
+  "test": "node tests/api.test.mjs",
+  "test:security": "node tests/security.test.mjs",
+  "test:lb": "node tests/lb.test.mjs",
+  "backup": "node ops/backup.js",
+  "test:integrations": "node tests/integrations.test.mjs",
+  "test:fixes": "node tests/fixes.test.mjs",
+  "test:contracts": "node tests/contracts.test.mjs",
+  "test:ui": "python3 tests/ui.test.py",
+  "test:exams": "node tests/exams.test.mjs",
+  "test:expiry": "node tests/expiry.test.mjs",
+  "test:payments": "node tests/payments.test.mjs",
+  "test:studio": "node tests/studio.test.mjs",
+  "test:studio-ui": "python3 tests/studio_ui.test.py"
+ },
+ "engines": {
+  "node": ">=22.13"
+ }
+}

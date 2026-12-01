@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: edu-platform
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_FILE
+        value: /data/data.db
+      - key: PORT
+        value: 3000
+      - key: ADMIN_USER
+        value: admin
+      - key: ADMIN_PASS
+        generateValue: true
+      - key: MASTER_KEY
+        generateValue: true
+      - key: SQLITE_SYNC
+        value: FULL
+      - key: TRUST_PROXY
+        value: 1
+      - key: ALLOW_PRIVATE_URLS
+        value: 0
