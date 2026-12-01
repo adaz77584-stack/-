@@ -64,7 +64,7 @@ function create({one,run,q,keyPath,masterKey,allowPrivate}){
     return{ok:true,detail:'مفيش اختبار اتصال لهذا النوع (ربط بالرابط فقط)'}}catch(e){return{ok:false,detail:e.message}}}
   // ---- فيديو ----
   function videoProvider(u){let x;try{x=new URL(u)}catch{return null}const h=x.hostname.toLowerCase();
-    if(/(^|\.)youtube\.com$|^youtu\.be$/.test(h))return'youtube';if(/(^|\.)vimeo\.com$/.test(h))return'vimeo';if(/mediadelivery\.net$|\.b-cdn\.net$/.test(h))return'bunny';if(/cloudflarestream\.com$|videodelivery\.net$/.test(h))return'cloudflare';
+    if(/(^|\.)youtube\.com$|^youtu\.be$|(^|\.)youtube-nocookie\.com$/.test(h))return'youtube';if(/(^|\.)vimeo\.com$/.test(h))return'vimeo';if(/mediadelivery\.net$|\.b-cdn\.net$/.test(h))return'bunny';if(/cloudflarestream\.com$|videodelivery\.net$/.test(h))return'cloudflare';
     if(/\.(mp4|webm|m3u8)(\?|$)/i.test(x.pathname+x.search))return'direct';return null}
   const videoOn=()=>Object.keys(REG).filter(k=>REG[k].cat==='video'&&isOn(k));
   return{REG,list,save,isOn,cfgOf,get,test,stripe,notify,videoProvider,videoOn,safeUrl,MASK,hx,enc,dec};

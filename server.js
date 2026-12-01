@@ -4,6 +4,9 @@ const http=require('node:http'),fs=require('node:fs'),path=require('node:path'),
 const {DatabaseSync}=require('node:sqlite');
 try{for(const l of fs.readFileSync(path.join(__dirname,'.env'),'utf8').split('\n')){const m=l.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/);if(m&&!(m[1] in process.env))process.env[m[1]]=m[2]}}catch{}
 const E=process.env,PORT=+E.PORT||3000;
+const VIDEO_DIR=path.join(path.dirname(E.DB_FILE||path.join(__dirname,'data.db')),'uploads','videos'),EXAM_VIDEO_DIR=path.join(VIDEO_DIR,'exams'),VIDEO_MAX=250*1024*1024;
+fs.mkdirSync(VIDEO_DIR,{recursive:true});
+fs.mkdirSync(EXAM_VIDEO_DIR,{recursive:true});
 const FAWRY={code:E.FAWRY_MERCHANT_CODE||'',key:E.FAWRY_SECURE_KEY||'',base:(E.FAWRY_BASE||'https://atfawry.fawrystaging.com').replace(/\/$/,''),email:E.FAWRY_CUSTOMER_EMAIL||'noreply@example.com',demo:E.DEMO_FAWRY==='1'};
 const FAWRY_ON=!!(FAWRY.code&&FAWRY.key);
 const db=new DatabaseSync(E.DB_FILE||path.join(__dirname,'data.db'));
@@ -34,9 +37,17 @@ CREATE TABLE IF NOT EXISTS lectures(id INTEGER PRIMARY KEY AUTOINCREMENT,cid INT
 CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY AUTOINCREMENT,lid INTEGER NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,sec TEXT,type TEXT,title TEXT,url TEXT);
 CREATE TABLE IF NOT EXISTS questions(id INTEGER PRIMARY KEY AUTOINCREMENT,lid INTEGER NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,kind TEXT,text TEXT,opts TEXT,correct INTEGER);
 CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY AUTOINCREMENT,sid INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,lid INTEGER NOT NULL REFERENCES lectures(id) ON DELETE CASCADE,kind TEXT,answers TEXT,score INTEGER,total INTEGER,ts INTEGER,UNIQUE(sid,lid,kind));`);
+addCol('questions','img','TEXT');
+addCol('media','mime','TEXT');
+addCol('media','size','INTEGER DEFAULT 0');
 db.exec(`CREATE INDEX IF NOT EXISTS i_subs_cid ON subs(cid);CREATE INDEX IF NOT EXISTS i_courses_tid ON courses(tid);CREATE INDEX IF NOT EXISTS i_courses_grade ON courses(grade);CREATE INDEX IF NOT EXISTS i_lec_cid ON lectures(cid,pos);CREATE INDEX IF NOT EXISTS i_media_lid ON media(lid,sec);CREATE INDEX IF NOT EXISTS i_q_lid ON questions(lid,kind);CREATE INDEX IF NOT EXISTS i_att_lid ON attempts(lid,kind);CREATE INDEX IF NOT EXISTS i_st_status ON students(status,id);CREATE INDEX IF NOT EXISTS i_pay_sid ON payments(sid);`);
 
 const getS=k=>one('select v from settings where k=?',k)?.v,setS=(k,v)=>run('insert into settings(k,v) values(?,?) on conflict(k) do update set v=excluded.v',k,String(v));
+if(!getS('video_secret'))setS('video_secret',crypto.randomBytes(32).toString('hex'));
+const videoSig=(id,exp,role,uid)=>crypto.createHmac('sha256',getS('video_secret')).update(`${id}|${exp}|${role}|${uid}`).digest('hex');
+const videoUrl=(id,u)=>{const exp=Date.now()+8*60*60*1000,role=u?.role||'anon',uid=u?.uid||0;return`/api/videos/${id}?e=${exp}&r=${role}&u=${uid}&s=${videoSig(id,exp,role,uid)}`};
+const examVideoSig=(id,exp,role,uid)=>crypto.createHmac('sha256',getS('video_secret')).update(`exam|${id}|${exp}|${role}|${uid}`).digest('hex');
+const examVideoUrl=(id,u)=>{const exp=Date.now()+8*60*60*1000,role=u?.role||'anon',uid=u?.uid||0;return`/api/exam-videos/${id}?e=${exp}&r=${role}&u=${uid}&s=${examVideoSig(id,exp,role,uid)}`};
 const INT=require('./integrations.js').create({one,run,q,keyPath:(E.DB_FILE||path.join(__dirname,'data.db'))+'.key',masterKey:E.MASTER_KEY,allowPrivate:E.ALLOW_PRIVATE_URLS==='1'});
 // ---------- أمان ----------
 const hashPw=p=>{const s=crypto.randomBytes(16).toString('hex');return s+':'+crypto.scryptSync(p,s,32).toString('hex')};
@@ -181,11 +192,11 @@ const cache=new Map();const cached=(k,ms,fn)=>{const c=cache.get(k);if(c&&c.t>Da
 const SUMS=(cond,hide)=>{const C=hide?cond+" and s.route<>'own'":cond;return`(select count(*) from subs s ${C}) n,(select coalesce(sum(s.g),0) from subs s ${C}) g,(select coalesce(sum(s.a),0) from subs s ${C}) a,(select coalesce(sum(s.f),0) from subs s ${C}) f,(select coalesce(sum(s.t),0) from subs s ${C}) t,(select coalesce(sum(s.a+s.f),0) from subs s ${C} and s.route='owed') o`};
 on('GET','/api/courses',(b,u,ctx)=>{
   const qs=ctx.qs,{lim,off,pg}=pageOf(qs),w=[],p=[],grade=qs.get('grade'),qq=(qs.get('q')||'').slice(0,60),tid=ctx.site?.tid||+qs.get('tid')||0,mine=qs.get('mine')==='1';
-  if(grade){w.push('c.grade=?');p.push(grade)}if(qq){w.push("c.title like ? escape '\\'");p.push(like(qq))}if(tid){w.push('c.tid=?');p.push(tid)}
-  {const kd=qs.get('kind');if(kd==='exam'||kd==='course'){w.push('c.kind=?');p.push(kd)}else if(!mine&&u?.role!=='admin')w.push("c.kind='course'")}
+  if(grade){w.push('c.grade=?');p.push(grade)}if(qq){w.push("(c.title like ? escape '\\' or c.subject like ? escape '\\' or t.name like ? escape '\\')");p.push(like(qq),like(qq),like(qq))}if(tid){w.push('c.tid=?');p.push(tid)}
+  {const kd=qs.get('kind');if(kd==='exam'||kd==='course'){w.push('c.kind=?');p.push(kd)}else if(kd!=='all'&&!mine&&u?.role!=='admin')w.push("c.kind='course'")}
   if(mine){if(u?.role==='teacher'){w.push('c.tid=?');p.push(u.uid)}else if(u?.role==='student'){w.push('exists(select 1 from subs where sid=? and cid=c.id)');p.push(u.uid)}}
   const priv=u?.role==='admin'||(u?.role==='teacher'&&mine),wh=w.length?'where '+w.join(' and '):'',stu=u?.role==='student';
-  const total=one(`select count(*) n from courses c ${wh}`,...p).n;
+  const total=one(`select count(*) n from courses c join teachers t on t.id=c.tid ${wh}`,...p).n;
   const rows=q(`select c.id,c.tid,t.name tname,t.pv tpv,c.cv,c.grade,c.title,c.price,c.old_price,c.subject,c.kind,c.ends_at,substr(c.descr,1,140) descr,(select count(*) from lectures where cid=c.id) nl${stu?',exists(select 1 from subs where sid=? and cid=c.id) sub':''}${priv?','+SUMS('where s.cid=c.id',u?.role==='admin'):''} from courses c join teachers t on t.id=c.tid ${wh} order by c.id desc limit ? offset ?`,...(stu?[u.uid]:[]),...p,lim,off);
   return{total,page:pg,limit:lim,rows};
 });
@@ -216,6 +227,7 @@ on('POST','/api/admin/mfa/disable',(b,u)=>{admin(u);const sec=getS('admin_totp')
 // ===== كورسات / محاضرات / محتوى / أسئلة =====
 const owns=(u,cid)=>{const c=one('select * from courses where id=?',cid);need(c,'غير موجود');need(u?.role==='admin'||(u?.role==='teacher'&&c.tid===u.uid));return c};
 const ownsL=(u,lid)=>{const l=one('select * from lectures where id=?',lid);need(l,'غير موجود');owns(u,l.cid);return l};
+const deleteVideoIfUnused=m=>{const hit=/^\/api\/videos\/(\d+)$/.exec(m.url||'');if(!hit||one('select 1 from media where url=? and id<>?',m.url,m.id))return;const ext=m.mime==='video/webm'?'webm':'mp4',file=path.join(VIDEO_DIR,`${hit[1]}.${ext}`);if(fs.existsSync(file))fs.unlinkSync(file)};
 const url=(v,max=1000)=>{v=str(v,max);if(v&&!/^https?:\/\//i.test(v))throw bad('الرابط لازم يبدأ بـ http أو https');return v};
 const img=v=>{v=str(v,220000);if(!v)return'';if(/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v)||/^https?:\/\//i.test(v))return v;throw bad('صورة غير صالحة')};
 const iso=v=>{v=str(v,40);if(!v)return null;if(isNaN(Date.parse(v)))throw bad('تاريخ غير صحيح');return new Date(v).toISOString()};
@@ -229,20 +241,36 @@ on('POST','/api/courses',(b,u)=>{need(u&&u.role!=='student');const tid=u.role===
 // تجديد الكورس / تغيير تاريخ الانتهاء. المحتوى والمشتركين والأرباح كلها بتفضل زي ما هي
 on('POST','/api/courses/:id/renew',(b,u,c,id)=>{const o=owns(u,+id),ea=endsAt(b.ends_at);if(ea===null)throw bad('اكتب تاريخ الانتهاء الجديد');run('update courses set ends_at=? where id=?',ea,o.id);audit('course_renewed','u'+u.uid,`c${o.id} → ${new Date(ea).toISOString()}`,c.ip);return{ok:1,ends_at:ea}});
 on('POST','/api/courses/:id/edit',(b,u,c,id)=>{const o=owns(u,+id);run('update courses set grade=?,title=?,price=?,old_price=?,subject=?,descr=?,cover=?,group_url=?,cv=? where id=?',...courseFields(b,o),b.cover!==undefined?Date.now():o.cv,+id);return{ok:1}});
-on('DELETE','/api/courses/:id',(b,u,c,id)=>{owns(u,+id);if(one('select 1 from subs where cid=?',+id))throw new Err(409,'الكورس عليه مشتركين ومسجّل له أرباح، مش ممكن حذفه');run('delete from courses where id=?',+id);return{ok:1}});
+on('DELETE','/api/courses/:id',(b,u,c,id)=>{owns(u,+id);if(one('select 1 from subs where cid=?',+id))throw new Err(409,'الكورس عليه مشتركين ومسجّل له أرباح، مش ممكن حذفه');const files=q("select m.id,m.url,m.mime from media m join lectures l on l.id=m.lid where l.cid=? and m.url like '/api/videos/%'",+id);run('delete from courses where id=?',+id);files.forEach(deleteVideoIfUnused);return{ok:1}});
 on('POST','/api/teachers/:id/profile',(b,u,c,id)=>{need(u&&(u.role==='admin'||(u.role==='teacher'&&u.uid===+id)));need(one('select 1 from teachers where id=?',+id),'غير موجود');
   const ph=b.photo!==undefined,old=one('select photo,pv from teachers where id=?',+id);run('update teachers set photo=?,pv=?,bio=?,loc_name=?,loc_addr=?,loc_map=?,loc_phone=?,lock=? where id=?',ph?img(b.photo):old.photo,ph?Date.now():old.pv,str(b.bio,1500),str(b.loc_name,120),str(b.loc_addr,300),url(b.loc_map),str(b.loc_phone,30),b.lock?1:0,+id);return{ok:1}});
+on('POST','/api/teacher/password',(b,u)=>{need(u?.role==='teacher','للمدرس فقط');const t=one('select hash from teachers where id=?',u.uid);need(t,'حساب المدرس غير موجود');
+  if(!chkPw(str(b.current,100),t.hash))throw bad('كلمة المرور الحالية غير صحيحة');const pass=str(b.new_pass,100);if(pass.length<8)throw bad('كلمة المرور الجديدة لازم تكون 8 أحرف على الأقل');
+  if(pass!==str(b.confirm,100))throw bad('تأكيد كلمة المرور غير مطابق');run('update teachers set hash=? where id=?',hashPw(pass),u.uid);
+  run("delete from sessions where role='teacher' and uid=? and token<>?",u.uid,u.token);return{ok:1}});
 on('POST','/api/courses/:id/lectures',(b,u,c,id)=>{owns(u,+id);const t=str(b.title,150);if(!t)throw bad('اكتب عنوان المحاضرة');const pos=(one('select max(pos) m from lectures where cid=?',+id).m||0)+1;
   return{id:Number(run('insert into lectures(cid,title,descr,release_at,pos) values(?,?,?,?,?)',+id,t,str(b.descr,500),iso(b.release_at),pos).lastInsertRowid)}});
 on('POST','/api/lectures/:id/edit',(b,u,c,id)=>{const l=ownsL(u,+id);run('update lectures set title=?,descr=?,release_at=? where id=?',str(b.title??l.title,150),str(b.descr??l.descr,500),b.release_at!==undefined?iso(b.release_at):l.release_at,+id);return{ok:1}});
-on('DELETE','/api/lectures/:id',(b,u,c,id)=>{ownsL(u,+id);run('delete from lectures where id=?',+id);return{ok:1}});
+on('DELETE','/api/lectures/:id',(b,u,c,id)=>{ownsL(u,+id);const files=q("select id,url,mime from media where lid=? and url like '/api/videos/%'",+id);run('delete from lectures where id=?',+id);files.forEach(deleteVideoIfUnused);return{ok:1}});
+on('POST','/api/courses/:id/copy-lessons',(b,u,c,id)=>{const src=owns(u,+id),entries=Array.isArray(b.lessons)?b.lessons:[];if(!entries.length||entries.length>100)throw bad('اختار من محاضرة واحدة إلى 100 محاضرة');
+  const ids=entries.map(x=>+(x&&x.id));if(ids.some(x=>!Number.isInteger(x)||x<1)||new Set(ids).size!==ids.length)throw bad('اختيار المحاضرات غير صحيح');
+  const originals=q(`select * from lectures where cid=? and id in (${ids.map(()=>'?').join(',')})`,src.id,...ids);if(originals.length!==ids.length)throw bad('فيه محاضرة مش موجودة في الكورس الأصلي');
+  const byId=new Map(originals.map(x=>[x.id,x])),title=str(b.title,150);if(!title)throw bad('اكتب اسم الكورس الجديد');
+  const fields=courseFields({grade:b.grade??src.grade,title,price:b.price??src.price,old_price:b.old_price??src.old_price,subject:b.subject??src.subject,descr:b.descr??src.descr,cover:b.cover??src.cover,group_url:b.group_url??src.group_url},src);
+  return tx(()=>{const cid=Number(run('insert into courses(tid,grade,title,price,old_price,subject,descr,cover,group_url,cv,ends_at) values(?,?,?,?,?,?,?,?,?,?,?)',src.tid,...fields,fields[6]?Date.now():src.cv||0,endsAt(b.ends_at)).lastInsertRowid);
+    for(let i=0;i<entries.length;i++){const old=byId.get(ids[i]),item=entries[i],release=item.release_at===undefined?null:iso(item.release_at),lid=Number(run('insert into lectures(cid,title,descr,release_at,pos) values(?,?,?,?,?)',cid,old.title,old.descr,release,i+1).lastInsertRowid);
+      for(const m of q('select sec,type,title,url,mime,size from media where lid=? order by id',old.id))run('insert into media(lid,sec,type,title,url,mime,size) values(?,?,?,?,?,?,?)',lid,m.sec,m.type,m.title,m.url,m.mime||null,m.size||0);
+      for(const x of q('select kind,text,opts,correct,img from questions where lid=? order by id',old.id))run('insert into questions(lid,kind,text,opts,correct,img) values(?,?,?,?,?,?)',lid,x.kind,x.text,x.opts,x.correct,x.img||'');
+      if(EXT2?.cloneLectureExams)EXT2.cloneLectureExams(old.id,lid,cid,src.tid);
+    }return{id:cid,lessons:entries.length}});
+});
 on('POST','/api/lectures/:id/media',(b,u,c,id)=>{ownsL(u,+id);const sec=str(b.sec,10),type=str(b.type,1);if(!['explain','extra'].includes(sec)||!['v','p'].includes(type))throw bad('نوع غير صحيح');
-  if(sec==='explain'&&type!=='v')throw bad('قسم الشرح فيديوهات فقط');const u2=url(b.url);if(!u2)throw bad('الرابط مطلوب');if(type==='v'){const vp=INT.videoProvider(u2);if(!vp)throw bad('رابط الفيديو لازم يكون من مزوّد مدعوم (YouTube / Vimeo / Bunny / Cloudflare أو رابط mp4/m3u8 مباشر)');if(!INT.isOn(vp))throw bad('مزوّد الفيديو '+REG[vp].name+' مش مفعّل من إدارة المنصة')}run('insert into media(lid,sec,type,title,url) values(?,?,?,?,?)',+id,sec,type,str(b.title,150)||'بدون عنوان',u2);return{ok:1}});
-on('DELETE','/api/media/:id',(b,u,c,id)=>{const m=one('select * from media where id=?',+id);need(m,'غير موجود');ownsL(u,m.lid);run('delete from media where id=?',+id);return{ok:1}});
+  if(sec==='explain'&&type!=='v')throw bad('قسم الشرح فيديوهات فقط');const u2=url(b.url);if(!u2)throw bad('الرابط مطلوب');if(type==='v'){let vu;try{vu=new URL(u2)}catch{throw bad('رابط الفيديو غير صحيح')}if(vu.protocol!=='https:')throw bad('رابط الفيديو لازم يكون HTTPS عشان يشتغل بأمان');const vp=INT.videoProvider(u2);if(!vp)throw bad('رابط الفيديو لازم يكون من مزوّد مدعوم (YouTube / Vimeo / Bunny / Cloudflare أو رابط mp4/m3u8 مباشر)');if(!INT.isOn(vp))throw bad('مزوّد الفيديو '+REG[vp].name+' مش مفعّل من إدارة المنصة')}run('insert into media(lid,sec,type,title,url) values(?,?,?,?,?)',+id,sec,type,str(b.title,150)||'بدون عنوان',u2);return{ok:1}});
+on('DELETE','/api/media/:id',(b,u,c,id)=>{const m=one('select * from media where id=?',+id);need(m,'غير موجود');ownsL(u,m.lid);run('delete from media where id=?',+id);deleteVideoIfUnused(m);return{ok:1}});
 on('POST','/api/lectures/:id/questions',(b,u,c,id)=>{ownsL(u,+id);const list=Array.isArray(b.list)?b.list:[b];if(!list.length||list.length>100)throw bad('عدد الأسئلة غير صحيح');
-  tx(()=>{for(const x of list){const kind=str(x.kind,4),text=str(x.text,1000),opts=(Array.isArray(x.opts)?x.opts:[]).map(o=>str(o,300)).filter(Boolean),cor=+x.correct;
-    if(!['quiz','hw'].includes(kind))throw bad('نوع غير صحيح');if(!text)throw bad('اكتب السؤال');if(opts.length<2||opts.length>6)throw bad('من 2 إلى 6 اختيارات');if(!Number.isInteger(cor)||cor<0||cor>=opts.length)throw bad('اختر الإجابة الصحيحة');
-    run('insert into questions(lid,kind,text,opts,correct) values(?,?,?,?,?)',+id,kind,text,JSON.stringify(opts),cor)}});return{ok:list.length}});
+  tx(()=>{for(const x of list){const kind=str(x.kind,4),text=str(x.text,1000),image=img(x.img),opts=(Array.isArray(x.opts)?x.opts:[]).map(o=>str(o,300)).filter(Boolean),cor=+x.correct;
+    if(!['quiz','hw'].includes(kind))throw bad('نوع غير صحيح');if(!text&&!image)throw bad('اكتب السؤال أو ارفع صورته');if(opts.length<2||opts.length>6)throw bad('من 2 إلى 6 اختيارات');if(!Number.isInteger(cor)||cor<0||cor>=opts.length)throw bad('اختر الإجابة الصحيحة');
+    run('insert into questions(lid,kind,text,opts,correct,img) values(?,?,?,?,?,?)',+id,kind,text,JSON.stringify(opts),cor,image)}});return{ok:list.length}});
 on('DELETE','/api/questions/:id',(b,u,c,id)=>{const x=one('select * from questions where id=?',+id);need(x,'غير موجود');ownsL(u,x.lid);run('delete from questions where id=?',+id);return{ok:1}});
 // ----- منطق الفتح والقفل (بيتطبق على السيرفر فقط) -----
 const endsAt=v=>{if(v===undefined||v===null||v==='')return null;let t=typeof v==='number'?v:(/^\d{4}-\d{2}-\d{2}$/.test(String(v))?Date.parse(v+'T23:59:59+02:00'):Date.parse(v));if(!Number.isFinite(t))throw bad('تاريخ الانتهاء غير صحيح');if(t<=Date.now())throw bad('تاريخ الانتهاء لازم يكون في المستقبل');if(t>Date.now()+5*365*864e5)throw bad('تاريخ الانتهاء بعيد جدًا (أقصى حد 5 سنين)');return t};
@@ -268,9 +296,9 @@ function lecStates(u,c){
 function courseView(u,id){
   const c=one('select * from courses where id=?',id);need(c,'الكورس غير موجود');const t=one('select id,name,subject,pv,bio,loc_name,loc_addr,loc_map,loc_phone,lock from teachers where id=?',c.tid),P=priv(u,c),sub=P||subscribed(u,c);
   const sts=lecStates(u,c),mediaBy=new Map();
-  for(const m of q('select id,lid,sec,type,title,url from media where lid in (select id from lectures where cid=?) order by id',c.id)){const k=m.lid+m.sec;(mediaBy.get(k)||mediaBy.set(k,[]).get(k)).push({id:m.id,type:m.type,title:m.title,url:m.url})}
+  for(const m of q('select id,lid,sec,type,title,url from media where lid in (select id from lectures where cid=?) order by id',c.id)){const k=m.lid+m.sec;(mediaBy.get(k)||mediaBy.set(k,[]).get(k)).push({id:m.id,type:m.type,title:m.title,url:m.url.startsWith('/api/videos/')?videoUrl(m.url.slice('/api/videos/'.length),u):m.url})}
   let qsBy=new Map(),stBy=new Map();
-  if(P){for(const x of q('select id,lid,kind,text,opts,correct from questions where lid in (select id from lectures where cid=?) order by id',c.id))(qsBy.get(x.lid)||qsBy.set(x.lid,[]).get(x.lid)).push({...x,opts:JSON.parse(x.opts)});
+  if(P){for(const x of q('select id,lid,kind,text,img,opts,correct from questions where lid in (select id from lectures where cid=?) order by id',c.id))(qsBy.get(x.lid)||qsBy.set(x.lid,[]).get(x.lid)).push({...x,opts:JSON.parse(x.opts)});
     for(const r of q('select lid,kind,count(*) n,avg(score*100.0/total) a from attempts where lid in (select id from lectures where cid=?) group by lid,kind',c.id))stBy.set(r.lid+r.kind,{n:r.n,a:r.a})}
   const lecs=sts.map(({l,nq,aq,ah,released,open,why,extraOpen})=>{
     const ex=mediaBy.get(l.id+'explain')||[],xt=mediaBy.get(l.id+'extra')||[];
@@ -284,7 +312,7 @@ const lecAccess=(u,lid)=>{const l=one('select * from lectures where id=?',lid);n
 on('POST','/api/lectures/:id/quiz',(b,u,c,id)=>{const {l,c:co,st}=lecAccess(u,+id);const kind=str(b.kind,4);if(!['quiz','hw'].includes(kind))throw bad('نوع غير صحيح');
   const qs=q('select * from questions where lid=? and kind=? order by id',l.id,kind),P=priv(u,co),at=u.role==='student'?done(u.uid,l.id,kind):null;
   const full=P||!!at,mine=at?JSON.parse(one('select answers from attempts where sid=? and lid=? and kind=?',u.uid,l.id,kind).answers):{};
-  return{kind,done:at,questions:qs.map(x=>({id:x.id,text:x.text,opts:JSON.parse(x.opts),...(full?{correct:x.correct,yours:mine[x.id]}:{})}))}});
+  return{kind,done:at,questions:qs.map(x=>({id:x.id,text:x.text,img:x.img||'',opts:JSON.parse(x.opts),...(full?{correct:x.correct,yours:mine[x.id]}:{})}))}});
 on('POST','/api/lectures/:id/submit',(b,u,c,id)=>{need(u?.role==='student','للطالب فقط');const {l}=lecAccess(u,+id);const kind=str(b.kind,4);if(!['quiz','hw'].includes(kind))throw bad('نوع غير صحيح');
   const ex=done(u.uid,l.id,kind);if(ex)return{already:1,...ex};const qs=q('select * from questions where lid=? and kind=?',l.id,kind);if(!qs.length)throw bad('مفيش أسئلة');
   const a=b.answers&&typeof b.answers==='object'?b.answers:{},clean={};let score=0;for(const x of qs){const v=a[x.id];if(Number.isInteger(v)){clean[x.id]=v;if(v===x.correct)score++}}
@@ -304,7 +332,7 @@ on('POST','/api/admin/teachers',(b,u)=>{admin(u);const name=str(b.name,100),sub=
   const pass=rnd(10),slug=rnd(8);const id=run('insert into teachers(name,subject,slug,pct,hash,contract,phone) values(?,?,?,?,?,?,?)',name,str(b.subject,80),slug,pct,hashPw(pass),sub?'subscription':'percent',ph||null).lastInsertRowid;return{id:Number(id),slug,pass,contract:sub?'subscription':'percent'}});
 on('POST','/api/admin/teachers/:id/pct',(b,u,c,id)=>{admin(u);if(one("select 1 from teachers where id=? and contract='subscription'",+id))throw bad('مدرس الاشتراك ملوش نسبة');const p=num(b.pct);if(p+fee()>100)throw bad('النسب أكبر من 100');run('update teachers set pct=? where id=?',p,+id);return{ok:1}});
 on('POST','/api/admin/teachers/:id/reset',(b,u,c,id)=>{admin(u);const pass=rnd(10);run('update teachers set hash=? where id=?',hashPw(pass),+id);run("delete from sessions where role='teacher' and uid=?",+id);return{pass}});
-on('DELETE','/api/admin/teachers/:id',(b,u,c,id)=>{admin(u);if(one('select 1 from subs s join courses c on c.id=s.cid where c.tid=?',+id))throw new Err(409,'المدرس عنده مشتركين وأرباح مسجّلة، مش ممكن حذفه');run('delete from teachers where id=?',+id);return{ok:1}});
+on('DELETE','/api/admin/teachers/:id',(b,u,c,id)=>{admin(u);if(one('select 1 from subs s join courses c on c.id=s.cid where c.tid=?',+id))throw new Err(409,'المدرس عنده مشتركين وأرباح مسجّلة، مش ممكن حذفه');const files=q("select m.id,m.url,m.mime from media m join lectures l on l.id=m.lid join courses c on c.id=l.cid where c.tid=? and m.url like '/api/videos/%'",+id);run('delete from teachers where id=?',+id);files.forEach(deleteVideoIfUnused);return{ok:1}});
 on('POST','/api/admin/students/:id/status',(b,u,c,id)=>{admin(u);if(!['approved','rejected','pending'].includes(b.status))throw bad('حالة غير صحيحة');const st=one('select phone from students where id=?',+id);if(!st)throw bad('غير موجود');run('update students set status=? where id=?',b.status,+id);if(b.status==='approved')notify(st.phone,`تم قبول حسابك على ${brand()}. تقدر تسجّل دخول دلوقتي.`,'student_approved');if(b.status==='rejected')notify(st.phone,`للأسف ما اتقبلش طلب التسجيل على ${brand()}. تواصل مع الدعم.`,'student_rejected');return{ok:1}});
 on('POST','/api/admin/codes',(b,u)=>{admin(u);const a=num(b.amount);if(!a)throw bad('اكتب المبلغ');const code=rnd(10);run('insert into codes(code,amount) values(?,?)',code,a);return{code}});
 on('POST','/api/admin/settings',(b,u)=>{admin(u);if(b.fee!==undefined&&b.fee!==''){const f=num(b.fee);if(f>100)throw bad('نسبة غير صحيحة');const mx=one('select coalesce(max(pct),0) m from teachers').m;if(mx+f>100)throw bad('نسبة الخدمة + أعلى نسبة مدير عند أي مدرس بتعدّي 100%');setS('fee',f)}
@@ -327,14 +355,14 @@ on('POST','/api/admin/students/(\\d+)/reset',(b,u,c,id)=>{admin(u);const s=one('
 
 addCol('courses','ends_at','INTEGER');
 EXT=require('./ext.js')({db,on,one,run,q,tx,Err,bad,need,str,num,getS,setS,audit,INT,rnd,two,img,url,fcfg,fawryCharge,fawryPaid,FAWRY,admin,notify,pageOf,E,sha,addCol});
-EXT2=require('./exams.js')({db,on,one,run,q,tx,Err,bad,need,str,num,getS,setS,audit,img,owns,student,subscribed,r2,pageOf,E,addCol});
+EXT2=require('./exams.js')({db,on,one,run,q,tx,Err,bad,need,str,num,getS,setS,audit,img,owns,student,subscribed,r2,pageOf,E,INT,examVideoUrl,addCol});
 EXT3=require('./pay.js')({db,on,one,run,q,tx,Err,bad,need,str,num,getS,setS,audit,INT,rnd,two,sha,r2,pageOf,admin,student,E,addCol,FAWRY,fcfg,fawryStatus,stOk,settle,applyFawryState,EXT,expiryDays,notify});
 EXT4=require('./studio.js')({db,on,one,run,q,tx,Err,bad,need,str,audit,admin});
 // ---------- السيرفر ----------
-const zlib=require('node:zlib'),{Guard}=require('./guard.js');
+const zlib=require('node:zlib'),{Guard}=require('./guard.js'),HLS_B=fs.readFileSync(path.join(path.dirname(require.resolve('hls.js')),'hls.min.js'));
 const guard=new Guard({rate:+E.RATE_LIMIT||300,onBan:(ip,why)=>{audit('ban',ip,why,ip);console.warn('[security] banned',ip,why)}});
 const SEC={'x-content-type-options':'nosniff','x-frame-options':'DENY','referrer-policy':'same-origin','strict-transport-security':'max-age=31536000; includeSubDomains','permissions-policy':'camera=(),microphone=(),geolocation=()','cross-origin-opener-policy':'same-origin',
-  'content-security-policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-src https://www.youtube.com https://player.vimeo.com https://iframe.mediadelivery.net https://iframe.cloudflarestream.com https://*.cloudflarestream.com; media-src *; img-src 'self' data: https:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"};
+  'content-security-policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com https://iframe.mediadelivery.net https://iframe.cloudflarestream.com https://*.cloudflarestream.com https://iframe.videodelivery.net; media-src *; img-src 'self' data: https:; connect-src 'self' https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"};
 const HTMLB=fs.readFileSync(path.join(__dirname,'public','index.html')),HTMLZ=zlib.gzipSync(HTMLB,{level:9});
 const imgCache=new Map();
 function image(kind,id){const k=kind+id,c=imgCache.get(k);const vr=kind==='t'?one('select pv v from teachers where id=?',id):one('select cv v from courses where id=?',id);if(!vr)return null;if(c&&c.v===vr.v)return c;
@@ -350,6 +378,7 @@ const srv=http.createServer(async(req,res)=>{
     const url=new URL(req.url,'http://x'),p=url.pathname;
     if(p==='/healthz')return send(200,{ok:1});
     if(p==='/readyz'){one('select 1');return send(200,{ok:1,db:1})}
+    if(req.method==='GET'&&p==='/vendor/hls.js')return send(200,HLS_B,{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=31536000, immutable'});
     if(p==='/_caddy/ask'){const cd=EXT.caddyAsk(url.searchParams.get('domain'),url.searchParams.get('t'));return send(cd,{ok:cd===200})}
     if(p==='/metrics'){if(ip!=='127.0.0.1'&&ip!=='::1'&&ip!=='::ffff:127.0.0.1'&&!E.METRICS_OPEN)throw new Err(403,'غير مسموح');return send(200,`app_requests_total ${M.req}\napp_errors_total ${M.err}\napp_rate_limited_total ${M.limited}\napp_banned_drops_total ${M.banned}\napp_uptime_seconds ${Math.round(process.uptime())}\n`,{'content-type':'text/plain'})}
     if(guard.honeypot(ip,p)){return req.socket.destroy()}
@@ -358,6 +387,79 @@ const srv=http.createServer(async(req,res)=>{
     if(req.method==='GET'&&p.startsWith('/img/')){const m=/^\/img\/(t|c)\/(\d+)$/.exec(p),im=m&&image(m[1],+m[2]);if(!im)throw new Err(404,'غير موجود');const et='"'+im.v+'"';
       if(req.headers['if-none-match']===et){res.writeHead(304,{...SEC,etag:et});return res.end()}res.writeHead(200,{...SEC,'content-type':im.type,'cache-control':'public, max-age=31536000, immutable',etag:et,'content-length':im.buf.length});return res.end(im.buf)}
     if(req.method==='GET'&&p.startsWith('/xf/')){const f=EXT2.file(p.slice(4),url.searchParams);res.writeHead(200,{...SEC,'content-type':f.type,'cache-control':'private, max-age=300','x-content-type-options':'nosniff','content-length':f.buf.length});return res.end(f.buf)}
+    if(req.method==='POST'&&/^\/api\/lectures\/\d+\/video$/.test(p)){
+      const id=+p.match(/\d+/)[0],u=auth(req);ownsL(u,id);const sec=url.searchParams.get('sec')||'explain';if(!['explain','extra'].includes(sec))throw bad('قسم المحاضرة غير صحيح');const mime=String(req.headers['content-type']||'').split(';')[0].trim().toLowerCase();
+      const ext=mime==='video/mp4'?'mp4':mime==='video/webm'?'webm':'';if(!ext)throw bad('ارفع فيديو بصيغة MP4 أو WebM');
+      if(+req.headers['content-length']>VIDEO_MAX)throw new Err(413,'الحد الأقصى لحجم الفيديو 250 ميجابايت');
+      const tmp=path.join(VIDEO_DIR,`${Date.now()}-${rnd(12)}.tmp`),head=Buffer.alloc(16);let size=0,headSize=0,handle;
+      try{
+        handle=await fs.promises.open(tmp,'wx');
+        for await(const chunk of req){size+=chunk.length;if(size>VIDEO_MAX)continue;
+          if(headSize<head.length){const n=Math.min(head.length-headSize,chunk.length);chunk.copy(head,headSize,0,n);headSize+=n}
+          let off=0;while(off<chunk.length){const w=await handle.write(chunk,off,chunk.length-off,null);off+=w.bytesWritten}
+        }
+        await handle.close();handle=null;
+        if(size>VIDEO_MAX)throw new Err(413,'الحد الأقصى لحجم الفيديو 250 ميجابايت');
+        if(size<12||(ext==='mp4'&&head.subarray(4,8).toString()!=='ftyp')||(ext==='webm'&&!head.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))))throw bad('محتوى الملف لا يطابق صيغة الفيديو المختارة');
+        let target='';
+        try{const mid=tx(()=>{const n=Number(run("insert into media(lid,sec,type,title,url,mime,size) values(?,?,?,?,?,?,?)",id,sec,'v',str(url.searchParams.get('title'),150)||'فيديو مرفوع','/api/videos/pending',mime,size).lastInsertRowid);
+            target=path.join(VIDEO_DIR,`${n}.${ext}`);fs.renameSync(tmp,target);run('update media set url=? where id=?',`/api/videos/${n}`,n);return n});
+          return send(200,{ok:1,id:mid});
+        }catch(e){if(target&&fs.existsSync(target))fs.unlinkSync(target);throw e}
+      }catch(e){if(handle)await handle.close();if(fs.existsSync(tmp))fs.unlinkSync(tmp);throw e}
+    }
+    if(req.method==='POST'&&/^\/api\/exams\/\d+\/video$/.test(p)){
+      const id=+p.match(/\d+/)[0],u=auth(req),sec=url.searchParams.get('sec')||'explain';EXT2.authorizeExamUpload(u,id);if(!['explain','solution'].includes(sec))throw bad('قسم الفيديو غير صحيح');
+      const mime=String(req.headers['content-type']||'').split(';')[0].trim().toLowerCase(),ext=mime==='video/mp4'?'mp4':mime==='video/webm'?'webm':'';
+      if(!ext)throw bad('ارفع فيديو بصيغة MP4 أو WebM');if(+req.headers['content-length']>VIDEO_MAX)throw new Err(413,'الحد الأقصى لحجم الفيديو 250 ميجابايت');
+      const tmp=path.join(EXAM_VIDEO_DIR,`${Date.now()}-${rnd(12)}.tmp`),head=Buffer.alloc(16);let size=0,headSize=0,handle;
+      try{
+        handle=await fs.promises.open(tmp,'wx');
+        for await(const chunk of req){size+=chunk.length;if(size>VIDEO_MAX)continue;
+          if(headSize<head.length){const n=Math.min(head.length-headSize,chunk.length);chunk.copy(head,headSize,0,n);headSize+=n}
+          let off=0;while(off<chunk.length){const w=await handle.write(chunk,off,chunk.length-off,null);off+=w.bytesWritten}
+        }
+        await handle.close();handle=null;
+        if(size>VIDEO_MAX)throw new Err(413,'الحد الأقصى لحجم الفيديو 250 ميجابايت');
+        if(size<12||(ext==='mp4'&&head.subarray(4,8).toString()!=='ftyp')||(ext==='webm'&&!head.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xDF,0xA3]))))throw bad('محتوى الملف لا يطابق صيغة الفيديو المختارة');
+        let mid=0,target='';
+        try{mid=EXT2.addUploadedVideo(u,id,sec,url.searchParams.get('title'),mime,size);target=path.join(EXAM_VIDEO_DIR,`${mid}.${ext}`);fs.renameSync(tmp,target);EXT2.updateUploadedVideo(mid);return send(200,{ok:1,id:mid})}
+        catch(e){if(mid)EXT2.removeVideoRecord(mid);if(target&&fs.existsSync(target))fs.unlinkSync(target);throw e}
+      }catch(e){if(handle)await handle.close();if(fs.existsSync(tmp))fs.unlinkSync(tmp);throw e}
+    }
+    if(req.method==='GET'&&/^\/api\/exam-videos\/\d+$/.test(p)){
+      const id=+p.match(/\d+/)[0],exp=+url.searchParams.get('e'),role=url.searchParams.get('r')||'',uid=+url.searchParams.get('u'),sig=url.searchParams.get('s')||'',expected=examVideoSig(id,exp,role,uid);
+      if(!(exp>Date.now())||exp>Date.now()+8*60*60*1000||!['anon','student','teacher','admin'].includes(role)||!Number.isInteger(uid)||!(/^[a-f0-9]{64}$/.test(sig))||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))throw new Err(403,'رابط الفيديو انتهى أو غير صالح');
+      if(role==='student'&&!one("select 1 from students where id=? and status='approved'",uid))throw new Err(403,'الحساب غير متاح');
+      if(role==='teacher'&&!one('select 1 from teachers where id=?',uid))throw new Err(403,'الحساب غير متاح');
+      if(role==='anon'&&uid!==0)throw new Err(403,'رابط الفيديو غير صالح');
+      const m=EXT2.mediaForStream(id,role==='anon'?null:{role,uid}),ext=m.mime==='video/webm'?'webm':'mp4',file=path.join(EXAM_VIDEO_DIR,`${id}.${ext}`);
+      if(!fs.existsSync(file))throw new Err(404,'ملف الفيديو غير موجود');
+      const size=fs.statSync(file).size;let start=0,end=size-1,status=200;
+      if(req.headers.range){const r=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range);if(!r||(!r[1]&&!r[2]))throw new Err(416,'نطاق الفيديو غير صالح');
+        if(!r[1]){const suffix=+r[2];if(!suffix)throw new Err(416,'نطاق الفيديو غير صالح');start=Math.max(0,size-suffix)}else start=+r[1];
+        end=r[2]?Math.min(+r[2],size-1):size-1;if(start>=size||end<start){res.writeHead(416,{...SEC,'content-range':`bytes */${size}`});return res.end()}status=206}
+      res.writeHead(status,{...SEC,'content-type':m.mime,'cache-control':'private, max-age=60','accept-ranges':'bytes','content-length':end-start+1,...(status===206?{'content-range':`bytes ${start}-${end}/${size}`}:{})});
+      const stream=fs.createReadStream(file,{start,end});stream.on('error',()=>{if(!res.headersSent)send(404,{error:'ملف الفيديو غير موجود'});else res.destroy()});return stream.pipe(res);
+    }
+    if(req.method==='GET'&&/^\/api\/videos\/\d+$/.test(p)){
+      const id=+p.match(/\d+/)[0],m=one("select * from media where type='v' and url=? order by id limit 1",`/api/videos/${id}`);if(!m)throw new Err(404,'الفيديو غير موجود');
+      const exp=+url.searchParams.get('e'),role=url.searchParams.get('r')||'',uid=+url.searchParams.get('u'),sig=url.searchParams.get('s')||'',expected=videoSig(id,exp,role,uid);
+      if(!(exp>Date.now())||exp>Date.now()+8*60*60*1000||!['anon','student','teacher','admin'].includes(role)||!Number.isInteger(uid)||!(/^[a-f0-9]{64}$/.test(sig))||!crypto.timingSafeEqual(Buffer.from(sig),Buffer.from(expected)))throw new Err(403,'رابط الفيديو انتهى أو غير صالح');
+      if(role==='student'&&!one("select 1 from students where id=? and status='approved'",uid))throw new Err(403,'الحساب غير متاح');
+      if(role==='teacher'&&!one('select 1 from teachers where id=?',uid))throw new Err(403,'الحساب غير متاح');
+      if(role==='anon'&&uid!==0)throw new Err(403,'رابط الفيديو غير صالح');
+      const viewer=role==='anon'?null:{role,uid},refs=q('select l.id lid,c.id cid from media x join lectures l on l.id=x.lid join courses c on c.id=l.cid where x.url=?',`/api/videos/${id}`);
+      const allowed=refs.some(r=>{const co=one('select * from courses where id=?',r.cid);return co&&lecStates(viewer,co).some(s=>s.l.id===r.lid&&s.open)});
+      if(!allowed)throw new Err(403,'غير مسموح بمشاهدة الفيديو');
+      const ext=m.mime==='video/webm'?'webm':'mp4',file=path.join(VIDEO_DIR,`${id}.${ext}`);if(!fs.existsSync(file))throw new Err(404,'ملف الفيديو غير موجود');
+      const size=fs.statSync(file).size;let start=0,end=size-1,status=200;
+      if(req.headers.range){const r=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range);if(!r)throw new Err(416,'نطاق الفيديو غير صالح');if(!r[1]&&!r[2])throw new Err(416,'نطاق الفيديو غير صالح');
+        if(!r[1]){const suffix=+r[2];if(!suffix)throw new Err(416,'نطاق الفيديو غير صالح');start=Math.max(0,size-suffix)}else start=+r[1];
+        end=r[2]?Math.min(+r[2],size-1):size-1;if(start>=size||end<start){res.writeHead(416,{...SEC,'content-range':`bytes */${size}`});return res.end()}status=206}
+      res.writeHead(status,{...SEC,'content-type':m.mime,'cache-control':'private, max-age=60','accept-ranges':'bytes','content-length':end-start+1,...(status===206?{'content-range':`bytes ${start}-${end}/${size}`}:{})});
+      const stream=fs.createReadStream(file,{start,end});stream.on('error',()=>{if(!res.headersSent)send(404,{error:'ملف الفيديو غير موجود'});else res.destroy()});return stream.pipe(res);
+    }
     if(req.method==='GET'&&!p.startsWith('/api/')){const gz=/gzip/.test(req.headers['accept-encoding']||'');res.writeHead(200,{...SEC,'content-type':'text/html; charset=utf-8','cache-control':'no-cache',...(gz?{'content-encoding':'gzip',vary:'accept-encoding'}:{})});return res.end(gz?HTMLZ:HTMLB)}
     if(!p.startsWith('/api/'))throw new Err(404,'غير موجود');
     const isUp=req.method==='POST'&&/^\/api\/exams\/\d+\/upload$/.test(p),maxB=isUp?9e6:6e5,parts=[];let size=0;for await(const ch of req){size+=ch.length;if(size>maxB){req.destroy();throw bad('الطلب كبير')}parts.push(ch)}const buf=Buffer.concat(parts),raw=isUp?'':buf.toString('utf8');
@@ -368,6 +470,6 @@ const srv=http.createServer(async(req,res)=>{
     throw new Err(404,'غير موجود');
   }catch(e){M.err++;if(!(e instanceof Err))console.error(e);send(e.c||500,{error:e instanceof Err?e.message:'خطأ في السيرفر'})}
 });
-srv.keepAliveTimeout=65e3;srv.headersTimeout=20e3;srv.requestTimeout=30e3;srv.maxHeadersCount=60;
+srv.keepAliveTimeout=65e3;srv.headersTimeout=20e3;srv.requestTimeout=15*60e3;srv.maxHeadersCount=60;
 srv.listen(PORT,E.BIND||'0.0.0.0',()=>console.log(`http://localhost:${PORT}  | pid ${process.pid} | فوري: ${fcfg().on?'متصل':FAWRY.demo?'تجريبي':'غير مفعّل'}`));
 process.on('SIGTERM',()=>{srv.close(()=>process.exit(0));setTimeout(()=>process.exit(0),8000).unref()});

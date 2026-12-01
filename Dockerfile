@@ -1,7 +1,9 @@
 FROM node:22-slim
 WORKDIR /app
 RUN mkdir -p /data /backups && chown node:node /data /backups
-COPY package.json server.js guard.js integrations.js ext.js exams.js pay.js studio.js ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY server.js guard.js integrations.js ext.js exams.js pay.js studio.js ./
 COPY public ./public
 COPY ops ./ops
 ENV NODE_ENV=production DB_FILE=/data/data.db PORT=3000

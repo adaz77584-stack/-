@@ -4,8 +4,8 @@ const crypto=require('node:crypto'),fs=require('node:fs'),path=require('node:pat
 const LABELS={ar:['أ','ب','ج','د','هـ','و','ز','ح'],en:['a','b','c','d','e','f','g','h']};
 const KINDS=['quiz','hw','workshop','review','final'],GRACE=30e3,SEC_TTL=10*60e3;
 module.exports=function install(X){
-  const {db,on,one,run,q,tx,Err,bad,need,str,num,getS,setS,audit,img,owns,student,subscribed,r2,pageOf,E}=X;
-  const DIR=path.join(path.dirname(E.DB_FILE||path.join(__dirname,'data.db')),'uploads');fs.mkdirSync(DIR,{recursive:true});
+  const {db,on,one,run,q,tx,Err,bad,need,str,num,getS,setS,audit,img,owns,student,subscribed,r2,pageOf,E,INT,examVideoUrl}=X;
+  const DIR=path.join(path.dirname(E.DB_FILE||path.join(__dirname,'data.db')),'uploads'),VIDEO_DIR=path.join(DIR,'videos','exams');fs.mkdirSync(DIR,{recursive:true});
   X.addCol('courses','kind',"TEXT DEFAULT 'course'");
   db.exec(`CREATE TABLE IF NOT EXISTS exams(id INTEGER PRIMARY KEY AUTOINCREMENT,tid INTEGER NOT NULL REFERENCES teachers(id),cid INTEGER NOT NULL REFERENCES courses(id),lid INTEGER,kind TEXT NOT NULL,title TEXT NOT NULL,descr TEXT,lang TEXT DEFAULT 'ar',total_grade REAL NOT NULL,pass_grade REAL NOT NULL,time_limit INTEGER DEFAULT 0,max_attempts INTEGER DEFAULT 1,max_opens INTEGER DEFAULT 0,grading TEXT DEFAULT 'auto',results_mode TEXT DEFAULT 'auto',released INTEGER DEFAULT 0,show_answers INTEGER DEFAULT 1,public_board INTEGER DEFAULT 0,published INTEGER DEFAULT 0,pos INTEGER DEFAULT 0,deleted INTEGER DEFAULT 0,ts INTEGER);
 CREATE INDEX IF NOT EXISTS i_exams_cid ON exams(cid,deleted);
@@ -20,6 +20,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS u_att_inprog ON exam_att(eid,sid) WHERE status
 CREATE TABLE IF NOT EXISTS exam_ans(aid INTEGER NOT NULL REFERENCES exam_att(id) ON DELETE CASCADE,qid INTEGER NOT NULL,choice INTEGER,text TEXT,auto_pts REAL,auto_note TEXT,man_pts REAL,note TEXT,PRIMARY KEY(aid,qid));
 CREATE TABLE IF NOT EXISTS exam_open(eid INTEGER NOT NULL,sid INTEGER NOT NULL,opens INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(eid,sid));
 CREATE TABLE IF NOT EXISTS exam_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,eid INTEGER NOT NULL,top INTEGER,ts INTEGER,rows TEXT,archived INTEGER DEFAULT 0);`);
+  db.exec(`CREATE TABLE IF NOT EXISTS exam_media(id INTEGER PRIMARY KEY AUTOINCREMENT,eid INTEGER NOT NULL REFERENCES exams(id),sec TEXT NOT NULL,type TEXT NOT NULL,title TEXT NOT NULL,url TEXT NOT NULL,mime TEXT,size INTEGER DEFAULT 0,ts INTEGER);CREATE INDEX IF NOT EXISTS i_exam_media_eid ON exam_media(eid,sec,id);`);
   X.addCol('exam_ans','ver','INTEGER');
   if(!getS('file_secret'))setS('file_secret',crypto.randomBytes(32).toString('hex'));
   const SECRET=()=>getS('file_secret');
@@ -51,6 +52,17 @@ CREATE TABLE IF NOT EXISTS exam_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,eid 
     return{kind,title,descr:str(b.descr??old?.descr,2000),lang,total,pass,time_limit:int(b.time_limit??old?.time_limit??0,0,600,'الوقت بالدقائق من 0 إلى 600'),max_attempts:int(b.max_attempts??old?.max_attempts??1,0,100,'عدد المحاولات من 0 (بلا حد) إلى 100'),max_opens:int(b.max_opens??old?.max_opens??0,0,1000,'عدد مرات الفتح من 0 (بلا حد) إلى 1000'),grading,rm,
       show:(b.show_answers??old?.show_answers??1)?1:0,board:(b.public_board??old?.public_board??0)?1:0}}
   const examRow=e=>({id:e.id,cid:e.cid,kind:e.kind,title:e.title,descr:e.descr,lang:e.lang,total_grade:e.total_grade,pass_grade:e.pass_grade,time_limit:e.time_limit,max_attempts:e.max_attempts,max_opens:e.max_opens,grading:e.grading,results_mode:e.results_mode,released:!!e.released,show_answers:!!e.show_answers,public_board:!!e.public_board,published:!!e.published,pos:e.pos});
+  const mediaRows=(eid,u)=>q('select id,sec,type,title,url,mime,size from exam_media where eid=? order by sec,id',eid).map(m=>({...m,url:m.url.startsWith('/api/exam-videos/')?examVideoUrl(m.id,u):m.url}));
+  const mediaForStream=(id,u)=>{const m=one('select * from exam_media where id=? and url like ? and mime is not null',+id,'/api/exam-videos/%');if(!m)throw new Err(404,'الفيديو غير موجود');
+    const e=exam(m.eid),c=one('select * from courses where id=?',e.cid);if(u?.role==='teacher'||u?.role==='admin')owns(u,e.cid);
+    else if(u?.role==='student'){student(u);if(!e.published||!subscribed(u,c))throw new Err(403,'غير مسموح بمشاهدة الفيديو')}
+    else if(c.price!==0||!subscribed(null,c))throw new Err(403,'غير مسموح بمشاهدة الفيديو');return m};
+  const addUploadedVideo=(u,eid,sec,title,mime,size)=>{const e=ownsE(u,+eid);if(!['explain','solution'].includes(sec))throw bad('قسم الفيديو غير صحيح');
+    return Number(run('insert into exam_media(eid,sec,type,title,url,mime,size,ts) values(?,?,?,?,?,?,?,?)',e.id,sec,'v',str(title,150)||'فيديو مرفوع','/api/exam-videos/pending',mime,size,Date.now()).lastInsertRowid)};
+  const authorizeExamUpload=(u,eid)=>ownsE(u,+eid);
+  const updateUploadedVideo=(id)=>run('update exam_media set url=? where id=?',`/api/exam-videos/${id}`,id);
+  const removeVideoRecord=id=>{const m=one('select * from exam_media where id=?',id);if(!m)return;run('delete from exam_media where id=?',id);
+    const hit=/^\/api\/exam-videos\/(\d+)$/.exec(m.url||'');if(hit){const file=path.join(VIDEO_DIR,`${hit[1]}.${m.mime==='video/webm'?'webm':'mp4'}`);if(fs.existsSync(file))fs.unlinkSync(file)}};
   function insertExam(tid,cid,f,lid,pub){return Number(run('insert into exams(tid,cid,lid,kind,title,descr,lang,total_grade,pass_grade,time_limit,max_attempts,max_opens,grading,results_mode,show_answers,public_board,published,pos,ts) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',tid,cid,lid||null,f.kind,f.title,f.descr,f.lang,f.total,f.pass,f.time_limit,f.max_attempts,f.max_opens,f.grading,f.rm,f.show,f.board,pub?1:0,one('select coalesce(max(pos),0)+1 n from exams where cid=?',cid).n,Date.now()).lastInsertRowid)}
   const lidOk=(cid,lid)=>{if(lid&&!one('select 1 from lectures where id=? and cid=?',+lid,cid))throw bad('المحاضرة مش تبع الكورس');return lid?+lid:null};
   // ---------- إنشاء/تعديل ----------
@@ -72,6 +84,11 @@ CREATE TABLE IF NOT EXISTS exam_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,eid 
   on('POST','/api/exams/:id/upload',(b,u,ctx,id)=>{const e=ownsE(u,+id),buf=ctx.buf;if(!buf||!buf.length)throw bad('مفيش ملف');if(buf.length>8*1024*1024)throw bad('الحجم الأقصى 8MB');const mime=sniff(buf);if(!mime)throw bad('الملف لازم يكون صورة JPG أو PNG أو WebP');
     const key=crypto.createHash('sha256').update(buf).digest('hex'),p=path.join(DIR,key);if(!fs.existsSync(p)){const tmp=p+'.'+process.pid+'.tmp';fs.writeFileSync(tmp,buf);fs.renameSync(tmp,p)}
     run('insert or ignore into exam_files(key,tid,mime,size,ts) values(?,?,?,?,?)',key,e.tid,mime,buf.length,Date.now());return{key,mime,size:buf.length,url:furl(key,u.uid)}});
+  on('POST','/api/exams/:id/media',(b,u,c,id)=>{const e=ownsE(u,+id),sec=str(b.sec,10),title=str(b.title,150)||'فيديو',raw=str(b.url,1000);if(!['explain','solution'].includes(sec))throw bad('قسم الفيديو غير صحيح');
+    let vu;try{vu=new URL(raw)}catch{throw bad('رابط الفيديو غير صحيح')}if(vu.protocol!=='https:')throw bad('رابط الفيديو لازم يكون HTTPS عشان يشتغل بأمان');
+    const vp=INT.videoProvider(raw);if(!vp)throw bad('رابط الفيديو لازم يكون من مزوّد مدعوم (YouTube / Vimeo / Bunny / Cloudflare أو رابط mp4/m3u8 مباشر)');if(!INT.isOn(vp))throw bad('مزوّد الفيديو مش مفعّل من إدارة المنصة');
+    run('insert into exam_media(eid,sec,type,title,url,ts) values(?,?,?,?,?,?)',e.id,sec,'v',title,raw,Date.now());return{ok:1}});
+  on('DELETE','/api/exam-media/:id',(b,u,c,id)=>{const m=one('select * from exam_media where id=?',+id);need(m,'غير موجود');ownsE(u,m.eid);removeVideoRecord(m.id);return{ok:1}});
   // ---------- الأسئلة ----------
   const keyOk=(key,tid)=>{key=str(key,64);if(!key)return'';if(!one('select 1 from exam_files where key=? and tid=?',key,tid))throw bad('صورة غير موجودة، ارفعها الأول');return key};
   const list=(v,max,len)=>(Array.isArray(v)?v:String(v||'').split('\n')).map(x=>String(x).trim().slice(0,len)).filter(Boolean).slice(0,max);
@@ -92,7 +109,7 @@ CREATE TABLE IF NOT EXISTS exam_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,eid 
   on('POST','/api/exams/:id/reorder',(b,u,c,id)=>{const e=ownsE(u,+id);const ids=Array.isArray(b.ids)?b.ids.map(Number):[],have=q('select id from exam_q where eid=?',e.id).map(r=>r.id);if(ids.length!==have.length||new Set(ids).size!==ids.length||!ids.every(x=>have.includes(x)))throw bad('ترتيب غير صحيح');tx(()=>ids.forEach((x,i)=>run('update exam_q set pos=? where id=?',i+1,x)));return{ok:1}});
   const qView=(e,qq,uid,full)=>{const chs=q('select pos,text,img from exam_c where qid=? order by pos',qq.id).map(c=>({text:c.text,img:furl(c.img,uid),img_key:full?c.img:undefined}));
     return{id:qq.id,pos:qq.pos,type:qq.type,text:qq.text,img:furl(qq.img,uid),img_key:full?qq.img:undefined,points:qq.points,choices:chs,labels:LABELS[e.lang].slice(0,chs.length),...(full?{correct:qq.correct,models:JSON.parse(qq.models||'[]'),mode:qq.mode,keywords:JSON.parse(qq.keywords||'[]'),explain:qq.explain}:{})}};
-  on('GET','/api/exams/:id/full',(b,u,c,id)=>{const e=ownsE(u,+id);return{exam:examRow(e),locked:hasAtt(e.id),questions:q('select * from exam_q where eid=? order by pos,id',e.id).map(x=>qView(e,x,u.uid,true))}});
+  on('GET','/api/exams/:id/full',(b,u,c,id)=>{const e=ownsE(u,+id);return{exam:examRow(e),locked:hasAtt(e.id),videos:mediaRows(e.id,u),questions:q('select * from exam_q where eid=? order by pos,id',e.id).map(x=>qView(e,x,u.uid,true))}});
   // ---------- المحاولات (الطالب) ----------
   const canTake=(u,e)=>{const s=student(u),c=one('select * from courses where id=?',e.cid);if(!e.published||!c)throw new Err(404,'الامتحان غير متاح');if(!subscribed(u,c))throw new Err(403,'لازم تشترك في الكورس الأول');return s};
   const myStats=(sid,eid)=>{const a=q("select n,status,score,pct,passed,submitted_at,dur_s from exam_att where eid=? and sid=? order by n",eid,sid),o=one('select opens from exam_open where eid=? and sid=?',eid,sid);return{attempts:a.length,opens:o?.opens||0,last:a[a.length-1]||null}};
@@ -153,7 +170,18 @@ CREATE TABLE IF NOT EXISTS exam_boards(id INTEGER PRIMARY KEY AUTOINCREMENT,eid 
     return{exam:examRow(e),attempts:g.n,students:g.students,avg_score:r2(g.avg),max_score:g.max,min_score:g.min,pass_rate:g.n?r2(g.passed*100/g.n):0,avg_duration_s:Math.round(g.dur),by_status:q('select status,count(*) n from exam_att where eid=? group by status',e.id),questions:qs.map(x=>({...x,correct_rate:r2(x.correct_rate*100)}))}});
   // ---------- قوائم ----------
   on('GET','/api/teacher/exams',(b,u)=>{need(u?.role==='teacher','للمدرس فقط');return{rows:q(`select e.*,c.title ctitle,c.kind ckind,(select count(*) from exam_q where eid=e.id) nq,(select count(*) from exam_att a where a.eid=e.id and a.status<>'in_progress') na,(select count(*) from exam_att a where a.eid=e.id and a.status='needs_review') pending from exams e join courses c on c.id=e.cid where e.tid=? and e.deleted=0 order by e.id desc limit 300`,u.uid).map(r=>({...examRow(r),ctitle:r.ctitle,ckind:r.ckind,nq:r.nq,na:r.na,pending:r.pending}))}});
-  function examsOf(u,c){const teacher=u?.role==='admin'||(u?.role==='teacher'&&c.tid===u.uid);const rows=q(`select * from exams where cid=? and deleted=0 ${teacher?'':'and published=1'} order by pos,id`,c.id);
-    return rows.map(e=>({...examRow(e),nq:one('select count(*) n from exam_q where eid=?',e.id).n,...(u?.role==='student'?{mine:myStats(u.uid,e.id)}:{})}))}
-  return{examsOf,file,norm,essayGrade,toNum,ratio};
+  function examsOf(u,c){const teacher=u?.role==='admin'||(u?.role==='teacher'&&c.tid===u.uid),canView=teacher||subscribed(u,c);const rows=q(`select * from exams where cid=? and deleted=0 ${teacher?'':'and published=1'} order by pos,id`,c.id);
+    return rows.map(e=>({...examRow(e),nq:one('select count(*) n from exam_q where eid=?',e.id).n,...(canView?{videos:mediaRows(e.id,u)}:{}),...(u?.role==='student'?{mine:myStats(u.uid,e.id)}:{})}))}
+  function cloneLectureExams(fromLid,toLid,cid,tid){
+    for(const e of q('select * from exams where lid=? and deleted=0 order by pos,id',fromLid)){
+      const pos=one('select coalesce(max(pos),0)+1 n from exams where cid=?',cid).n;
+      const eid=Number(run('insert into exams(tid,cid,lid,kind,title,descr,lang,total_grade,pass_grade,time_limit,max_attempts,max_opens,grading,results_mode,released,show_answers,public_board,published,pos,deleted,ts) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        tid,cid,toLid,e.kind,e.title,e.descr,e.lang,e.total_grade,e.pass_grade,e.time_limit,e.max_attempts,e.max_opens,e.grading,e.results_mode,e.released,e.show_answers,e.public_board,e.published,pos,0,Date.now()).lastInsertRowid);
+      for(const x of q('select * from exam_q where eid=? order by pos,id',e.id)){
+        const qid=Number(run('insert into exam_q(eid,pos,type,text,img,points,correct,models,mode,keywords,explain) values(?,?,?,?,?,?,?,?,?,?,?)',eid,x.pos,x.type,x.text,x.img,x.points,x.correct,x.models,x.mode,x.keywords,x.explain).lastInsertRowid);
+        for(const choice of q('select pos,text,img from exam_c where qid=? order by pos',x.id))run('insert into exam_c(qid,pos,text,img) values(?,?,?,?)',qid,choice.pos,choice.text,choice.img);
+      }
+    }
+  }
+  return{examsOf,file,norm,essayGrade,toNum,ratio,cloneLectureExams,addUploadedVideo,authorizeExamUpload,updateUploadedVideo,removeVideoRecord,mediaForStream};
 };
